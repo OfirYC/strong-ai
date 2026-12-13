@@ -1,3 +1,4 @@
+import re
 import json
 from datetime import datetime
 from typing import Dict, Any, List
@@ -87,7 +88,7 @@ class ExerciseSearch(BaseTool):
                 },
                 {
                     "$or": [
-                        {"name": {"$regex": query, "$options": "i"}},
+                        {"name": {"$regex": re.escape(query), "$options": "i"}},
                         {"muscle_loads.slug": {"$in": _muscle_slugs_for_query(query)}},
                     ]
                 },
@@ -163,7 +164,7 @@ class ExerciseGetByIds(BaseTool):
             return json.dumps({"error": "No valid IDs provided"})
 
         exercises = await db.exercises.find(
-            {"_id": {"$in": object_ids}}
+            {"_id": {"$in": object_ids}, "user_id": {"$in": [None, ctx["user_id"]]}}
         ).to_list(len(object_ids))
 
         items = []
@@ -253,7 +254,7 @@ class ExerciseCreateBatch(BaseTool):
                 exercise_kind = DEFAULT_EXERCISE_KIND
 
             existing = await db.exercises.find_one(
-                {"name": {"$regex": f"^{name}$", "$options": "i"}}
+                {"name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}, "user_id": {"$in": [None, user_id]}}
             )
 
             if existing:

@@ -153,7 +153,7 @@ class WorkoutHistoryGetByExercise(BaseTool):
 
         ex_kind = DEFAULT_EXERCISE_KIND
         if ObjectId.is_valid(exercise_id):
-            ex_doc = await db.exercises.find_one({"_id": ObjectId(exercise_id)})
+            ex_doc = await db.exercises.find_one({"_id": ObjectId(exercise_id), "user_id": {"$in": [None, user_id]}})
             if ex_doc and ex_doc.get("exercise_kind"):
                 ex_kind = ex_doc["exercise_kind"]
         if ex_kind not in EXERCISE_KIND_RULES:

@@ -132,7 +132,21 @@ def get_db(user_id: str):
 
 
 # Create the main app without a prefix
-app = FastAPI(title="Strong Workout Tracker API")
+from contextlib import asynccontextmanager
+import sys
+from stronger_mcp import install
+
+
+@asynccontextmanager
+async def lifespan(app):
+    try:
+        async with mcp_manager.run():
+            yield
+    finally:
+        client.close()
+
+
+app = FastAPI(title="Strong Workout Tracker API", lifespan=lifespan)
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
@@ -1395,10 +1409,18 @@ async def update_workout(
     workout_data: WorkoutSessionUpdate,
     user_id: str = Depends(get_current_user),
 ):
+    return await apply_workout_update(workout_id, workout_data, user_id)
+
+
+async def apply_workout_update(workout_id, workout_data, user_id, previous=None):
     update_dict = workout_data.dict(exclude_unset=True)
-    result = await get_db(user_id).workouts.update_one(
-        {"_id": ObjectId(workout_id), "user_id": user_id}, {"$set": update_dict}
-    )
+    selector = {"_id": ObjectId(workout_id), "user_id": user_id}
+    if previous is not None:
+        # Do not overwrite newer sets recorded by a concurrent app sync.
+        selector.update(exercises=previous.get("exercises"), ended_at=previous.get("ended_at"))
+    result = await get_db(user_id).workouts.update_one(selector, {"$set": update_dict})
+    if previous is not None and not result.matched_count:
+        raise HTTPException(status_code=409, detail="Workout changed. Read it again.")
 
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Workout not found")
@@ -1751,6 +1773,7 @@ async def get_workout_detail(workout_id: str, user_id: str = Depends(get_current
             await get_db(user_id)
             .exercises.find(
                 {
+                    "user_id": {"$in": [None, user_id]},
                     "_id": {
                         "$in": [
                             ObjectId(eid)
@@ -2008,7 +2031,7 @@ async def get_muscle_volume(
         if ex.get("exercise_id")
     }
     valid_ids = [ObjectId(i) for i in ex_ids if ObjectId.is_valid(i)]
-    ex_docs = await db.exercises.find({"_id": {"$in": valid_ids}}).to_list(length=None)
+    ex_docs = await db.exercises.find({"_id": {"$in": valid_ids}, "user_id": {"$in": [None, user_id]}}).to_list(length=None)
     ex_info: Dict[str, dict] = {
         str(d["_id"]): {
             "name": d.get("name", ""),
@@ -2853,6 +2876,4 @@ app.add_middleware(
 )
 
 
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
+mcp_manager = install(sys.modules[__name__])

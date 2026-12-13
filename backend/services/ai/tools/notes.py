@@ -1,3 +1,4 @@
+import re
 # services/ai/tools/notes_tools.py
 
 from datetime import datetime
@@ -239,7 +240,7 @@ class SearchNotesTool(BaseTool):
             if tags:
                 mongo_filter["tag"] = {"$in": tags}
             if query:
-                mongo_filter["content"] = {"$regex": query, "$options": "i"}
+                mongo_filter["content"] = {"$regex": re.escape(query), "$options": "i"}
             docs = await db.notes.find(mongo_filter).sort("created_at", -1).to_list(limit)
 
         # If still empty and we had both query+tags, relax to tags-only

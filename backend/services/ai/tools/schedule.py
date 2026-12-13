@@ -709,7 +709,7 @@ class SchedulePatchOccurrence(BaseTool):
         "To modify the series rule itself (affecting all occurrences), use schedule__update_workout instead.\n"
         "To permanently remove the entire series, use schedule__delete_workout instead.\n"
         "To cancel a one-off (non-recurring) workout, use schedule__delete_workout instead.\n\n"
-        "NOTE: If an override already exists for this (series_id, date) pair, it will be replaced."
+        "NOTE: If an override already exists for this (series_id, date) pair, it will be updated in place."
     )
     parameters = {
         "type": "object",
@@ -794,15 +794,27 @@ class SchedulePatchOccurrence(BaseTool):
         )
         resolved_inline = inline_exercises  # None means use template
 
-        # Remove any existing override for this occurrence before inserting new one
-        await db.planned_workouts.delete_one(
-            {
-                "user_id": user_id,
-                "is_override": True,
-                "recurrence_parent_id": series_id,
-                "original_date": original_date,
-            }
-        )
+        selector = {
+            "user_id": user_id,
+            "is_override": True,
+            "recurrence_parent_id": series_id,
+            "original_date": original_date,
+        }
+        existing = await db.planned_workouts.find_one(selector)
+        if existing:
+            changes = {k: args[k] for k in ("name", "type", "notes", "status") if k in args}
+            if "new_date" in args:
+                changes["date"] = new_date
+            if template_id or inline_exercises is not None:
+                changes.update(template_id=template_id, inline_exercises=inline_exercises)
+            if changes:
+                await db.planned_workouts.update_one(
+                    {**selector, "_id": existing["_id"]}, {"$set": changes}
+                )
+            return json.dumps({"success": True, "override_id": str(existing["_id"]),
+                               "new_date": changes.get("date", existing["date"])})
+        if not template_id and inline_exercises is None:
+            resolved_inline = series.get("inline_exercises")
 
         override_doc: Dict[str, Any] = {
             "user_id": user_id,
