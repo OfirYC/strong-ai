@@ -4,7 +4,7 @@ import hashlib
 import json
 import logging
 from contextvars import ContextVar
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from bson import ObjectId
 from fastapi import HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
@@ -46,6 +46,10 @@ class Session(BaseModel):
     workout_id: str
 
 
+class TemplateId(BaseModel):
+    template_id: str
+
+
 class SessionEdit(Session):
     changes: WorkoutSessionUpdate
 
@@ -77,7 +81,17 @@ class Conversation(BaseModel):
     conversation_id: str
 
 
+DELETE = {"schedule__delete_workout", "template__delete"}
+
 EXTRA = {
+    "schedule__delete_workout": (
+        Session,
+        "Remove an unstarted future plan or future series without overrides. Never removes a logged workout. Use only when asked to delete.",
+    ),
+    "template__delete": (
+        TemplateId,
+        "Remove your unused template only if no schedule or session references it. Use only when asked to delete.",
+    ),
     "profile_get": (BaseModel, "Read current profile, goals and measurements."),
     "profile_update": (ProfileUpdate, "Change supplied profile fields only."),
     "training_reference": (
@@ -138,19 +152,24 @@ def catalog():
             description = "Move, edit or skip one recurring occurrence by series_id and original date. Existing overrides retain their IDs."
         if name == "list_notes":
             description = "List your notes with IDs for editing."
-        write = name in WRITE or name in {
-            "workout_start",
-            "workout_update",
-            "exercise_update",
-            "profile_update",
-            "note_edit",
-        }
+        write = (
+            name in DELETE
+            or name in WRITE
+            or name
+            in {
+                "workout_start",
+                "workout_update",
+                "exercise_update",
+                "profile_update",
+                "note_edit",
+            }
+        )
         yield types.Tool(
             name=name,
             description=description,
             inputSchema={**schema, "additionalProperties": False},
             annotations=types.ToolAnnotations(
-                readOnlyHint=not write, openWorldHint=False
+                readOnlyHint=not write, destructiveHint=write, openWorldHint=False
             ),
         )
 
@@ -187,6 +206,53 @@ def preserve_history(previous, changes):
                     raise ValueError(f"Retain recorded {field} for each set")
 
 
+def today():
+    # Stronger stores calendar dates without offsets. Use the owner's UTC+7 day.
+    return datetime.now(timezone(timedelta(hours=7))).date().isoformat()
+
+
+async def delete_unused(db, uid, data):
+    scope = {"user_id": uid}
+    if isinstance(data, TemplateId):
+        oid = ObjectId(data.template_id)
+        reference = {**scope, "template_id": {"$in": [oid, str(oid)]}}
+        if await db.workouts.find_one(reference) or await db.planned_workouts.find_one(
+            reference
+        ):
+            raise ValueError("Template is linked to a plan or workout")
+        result = await db.templates.delete_one({**scope, "_id": oid})
+    else:
+        oid = ObjectId(data.workout_id)
+        # Series sessions may point at synthetic <parent>:<date> IDs.
+        linked = {
+            **scope,
+            "$or": [
+                {"planned_workout_id": oid},
+                {"planned_workout_id": {"$regex": f"^{oid}(:|$)"}},
+            ],
+        }
+        children = {**scope, "recurrence_parent_id": {"$in": [oid, str(oid)]}}
+        if await db.workouts.find_one(linked) or await db.planned_workouts.find_one(
+            children
+        ):
+            raise ValueError("Plan has sessions or overrides")
+        result = await db.planned_workouts.delete_one(
+            {
+                **scope,
+                "_id": oid,
+                "date": {"$gt": today(), "$regex": r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                "status": "planned",
+                "workout_session_id": None,
+                "is_override": {"$ne": True},
+                "recurrence_parent_id": None,
+                "original_date": None,
+            }
+        )
+    if not result.deleted_count:
+        raise ValueError("Record unavailable or protected")
+    return {"deleted": str(oid)}
+
+
 async def run(api, uid, name, args):
     db = api.get_db(uid)
     scope = {"user_id": uid}
@@ -200,6 +266,15 @@ async def run(api, uid, name, args):
             PlannedWorkoutType(args["type"])
         if any(d not in range(7) for d in args.get("recurrence_days", [])):
             raise ValueError("Expected weekday 0–6")
+    if name == "schedule__update_workout" and ("date" in args or "status" in args):
+        current = await db.planned_workouts.find_one(
+            {**scope, "_id": ObjectId(args["workout_id"])}
+        )
+        if current and (
+            current["date"] <= today()
+            or current.get("status") in {"completed", "skipped"}
+        ):
+            raise ValueError("Cannot move or reset a historical plan")
     if args.get("template_id") and not await db.templates.find_one(
         {**scope, "_id": ObjectId(args["template_id"])}
     ):
@@ -221,6 +296,8 @@ async def run(api, uid, name, args):
         return await TOOL_REGISTRY[name].execute(args, {"db": db, "user_id": uid})
     model = EXTRA[name][0]
     data = model.model_validate(args) if model != BaseModel else None
+    if name in DELETE:
+        return await delete_unused(db, uid, data)
     if name == "profile_get":
         return await api.get_profile(uid)
     if name == "profile_update":

@@ -1,3 +1,4 @@
+import json
 import asyncio
 import hashlib
 import os
@@ -17,9 +18,13 @@ from models import WorkoutSessionUpdate
 
 def test_catalog():
     tools = list(catalog())
-    assert len(tools) == 38
+    assert len(tools) == 40
     for tool in tools:
-        assert "delete" not in tool.name
+        if "delete" in tool.name:
+            assert tool.name in {"schedule__delete_workout", "template__delete"}
+            assert (
+                tool.annotations.destructiveHint and not tool.annotations.readOnlyHint
+            )
         Draft202012Validator.check_schema(tool.inputSchema)
 
 
@@ -79,13 +84,58 @@ def test_transport(monkeypatch):
                     clientInfo={"name": "test", "version": "1"},
                 )
             )["serverInfo"]["name"] == "Stronger"
-            assert len((await rpc("tools/list"))["tools"]) == 38
+            assert len((await rpc("tools/list"))["tools"]) == 40
             assert (await call("workout_get", workout_id=str(other)))["isError"]
             assert (await call("workouts_list", user_id="another"))["isError"]
             assert (await call("delete_note"))["isError"]
             result = await call("workout_start", name="Test")
             assert not result["isError"], result
             assert await db.workouts.count_documents({"user_id": uid}) == 1
+
+            async def success(tool, **params):
+                reply = await call(tool, **params)
+                assert not reply["isError"], reply
+                return json.loads(reply["content"][0]["text"])
+
+            template = (await db.templates.insert_one({"user_id": uid})).inserted_id
+            plan = await success(
+                "schedule__add_workout",
+                date="2099-02-01",
+                name="Test",
+                template_id=str(template),
+            )
+            pid = plan["id"]
+            assert (await call("template__delete", template_id=str(template)))[
+                "isError"
+            ]
+            await success("schedule__update_workout", workout_id=pid, name="Edited")
+            assert (await success("schedule_list"))[0]["name"] == "Edited"
+            await success("schedule__delete_workout", workout_id=pid)
+            assert not await success("schedule_list")
+            await success("template__delete", template_id=str(template))
+            for change in [
+                {"date": "2000-01-01"},
+                {"user_id": str(ObjectId())},
+                {"status": "completed"},
+                {"is_override": True},
+                {"workout_session_id": "linked"},
+                {},
+            ]:
+                doc = {
+                    "date": "2099-02-02",
+                    "status": "planned",
+                    "user_id": uid,
+                    **change,
+                }
+                item = (await db.planned_workouts.insert_one(doc)).inserted_id
+                if not change:
+                    await db.workouts.insert_one(
+                        {"user_id": uid, "planned_workout_id": f"{item}:2099-02-02"}
+                    )
+                assert (await call("schedule__delete_workout", workout_id=str(item)))[
+                    "isError"
+                ]
+                assert await db.planned_workouts.find_one({"_id": item})
             parent = (
                 await db.planned_workouts.insert_one(
                     {"user_id": uid, "is_recurring": True, "name": "Run"}
@@ -99,7 +149,9 @@ def test_transport(monkeypatch):
                     notes=notes,
                 )
                 assert not result["isError"], result
-                doc = await db.planned_workouts.find_one({"is_override": True})
+                doc = await db.planned_workouts.find_one(
+                    {"is_override": True, "recurrence_parent_id": str(parent)}
+                )
                 if notes == "original":
                     original = doc["_id"]
                 assert doc["_id"] == original and doc["notes"] == notes
